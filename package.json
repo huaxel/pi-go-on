@@ -47,5 +47,14 @@
     "index.ts",
     "README.md",
     "LICENSE"
-  ]
+  ],
+  "overrides": {
+    "@earendil-works/pi-coding-agent": {
+      "cross-spawn": "7.1.2",
+      "minimatch": "11.0.10"
+    },
+    "@earendil-works/pi-mcp": {
+      "cross-spawn": "7.1.2"
+    }
+  }
 }
