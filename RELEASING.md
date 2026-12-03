@@ -6,7 +6,7 @@ Trusted publishing is configured and validated; the release path is complete.
 
 - `0.1.0` was the manual first publish. The registry also holds `0.0.0-stage`, npm's placeholder from the staged first publish: it has no dist-tag and nothing resolves to it. Leave it alone.
 - `0.1.1` was the first OIDC publish, validating the trusted publisher.
-- `0.1.2` is `latest`: it ships the npm README fixes (a link that 404'd because `RELEASING.md` is not in `files`, plus the migration warning about enabling both the package and a standalone file copy). Verified end to end with `./scripts/verify-release.sh 0.1.2`.
+- `0.1.2` shipped the npm README fixes (a link that 404'd because `RELEASING.md` is not in `files`, plus the migration warning about enabling both the package and a standalone file copy). Verified end to end with `./scripts/verify-release.sh 0.1.2`.
 - The `npm-release` environment exists and is restricted to the `main` branch. No required reviewers are configured.
 - The published tarball was checked against the repository for both `0.1.1` and `0.1.2`: each release's `index.ts` is byte-identical to `main`, its shasum matches the registry, and `./scripts/verify-release.sh` reports it verified end to end.
 

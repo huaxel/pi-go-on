@@ -61,10 +61,8 @@ const assertContinuationPrompt = (prompt, message) => {
     "seek an independent or reproducible check where useful",
     "Borrow another field's technique only when it addresses a specific weakness",
     "don't role-play experts",
-    "do not broaden the task",
-    "materially change scope, cost, risk, or commitments without approval",
-    "without explicit authorization",
-    "If blocked or a decision/approval is genuinely needed, stop",
+    "Keep going within the original scope and constraints",
+    "If you can't make further progress without my input, tell me what you need",
   ]) {
     assert(prompt.includes(requirement), `${message}: missing ${requirement}`);
   }
