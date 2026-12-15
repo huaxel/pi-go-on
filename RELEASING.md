@@ -7,8 +7,11 @@ Trusted publishing is configured and validated; the release path is complete.
 - `0.1.0` was the manual first publish. The registry also holds `0.0.0-stage`, npm's placeholder from the staged first publish: it has no dist-tag and nothing resolves to it. Leave it alone.
 - `0.1.1` was the first OIDC publish, validating the trusted publisher.
 - `0.1.2` shipped the npm README fixes (a link that 404'd because `RELEASING.md` is not in `files`, plus the migration warning about enabling both the package and a standalone file copy). Verified end to end with `./scripts/verify-release.sh 0.1.2`.
+- `0.1.3` simplified the continuation prompt so one nudge fits more kinds of work.
+- `0.1.4` fixed the auto-mode stop and resume behavior found in review: an Esc before the run wrote a message is no longer nudged again, a burst no longer survives a session switch, a throwing credential lookup disarms instead of wedging the start watchdog, completion detection reads the whole reply and its final line, and every `/go-on mode` spelling is answered locally. Verified end to end with `./scripts/verify-release.sh 0.1.4`.
+- npm accepts a publish asynchronously. The workflow prints `Your package is being processed and may take a few minutes` and then succeeds, but the registry can keep returning 404 for the new version, and afterwards for its tarball, for several minutes. `0.1.4` took about ten minutes for the version and five more for the tarball. `./scripts/verify-release.sh` fails inside that window: wait for the tarball URL to return 200 rather than pushing a second publish at the same version.
 - The `npm-release` environment exists and is restricted to the `main` branch. No required reviewers are configured.
-- The published tarball was checked against the repository for both `0.1.1` and `0.1.2`: each release's `index.ts` is byte-identical to `main`, its shasum matches the registry, and `./scripts/verify-release.sh` reports it verified end to end.
+- The published tarball was checked against the repository for `0.1.1`, `0.1.2`, and `0.1.4`: each release's `index.ts` is byte-identical to `main` at that version, its shasum matches the registry, and `./scripts/verify-release.sh` reports it verified end to end.
 
 Run `./scripts/npm-release-setup.sh` from a clean `main` checkout for the staged one-time npm bootstrap. It stops after the initial publish so the next version can be prepared and pushed before trusted-publisher setup. Publishing is a deliberate manual action. CI does not publish on pushes or tags.
 
