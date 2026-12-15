@@ -43,6 +43,9 @@
  *     moving to tests" does NOT count — that's a pause, not a wrap-up)
  *   - stop after two consecutive verbal answers with no tool work
  *   - hard cap (MAX_NUDGES) as a safety net against work loops
+ *
+ * It also disarms when the session or branch changes under an armed burst, so
+ * a run of nudges never follows the user into another transcript.
  */
 import type {
   ExtensionAPI,
@@ -70,9 +73,9 @@ export default function (pi: ExtensionAPI) {
    *  up") would otherwise disarm mid-task. Whole-message "All set." /
    *  "Wrapped up." still count via STANDALONE_DONE_PHRASE below. */
   const DONE_PHRASE =
-    /\b(?:all done|done here|done with everything|everything['’]?s done|task complete|tasks complete|i['’]?m done|i am done|that['’]s (?:it|all)|that is all|nothing (?:else|more|left)(?: to do)?|no further (?:work|tasks|steps))\b[.!?]*$/i;
+    /\b(?:all done|all tasks (?:are )?(?:done|complete|completed|finished)|done here|done with everything|everything['’]?s done|task complete|tasks complete|i['’]?m done|i am done|that['’]s (?:it|all)|that is all|nothing (?:else|more|left)(?: to do)?|nothing remains|no further (?:work|tasks|steps)(?: remains?)?|remaining:\s*(?:nothing|none))\b[.!?]*$/i;
   const SUBJECT_DONE_PHRASE =
-    /^(?:(?:the|all) )?(?:task|tasks|work|changes|implementation|request|refactor|job|project|goal|deliverable|assignment|everything) (?:is|are|was|were|has been|have been) (?:done|complete|completed|finished|all set|wrapped up)[.!?]*$/i;
+    /^(?:(?:the|all) )?(?:task|tasks|work|changes|implementation|request|refactor|job|project|goal|deliverable|assignment|everything) (?:(?:is|are|was|were|has been|have been) )?(?:done|complete|completed|finished|all set|wrapped up)[.!?]*$/i;
   const STANDALONE_DONE_PHRASE = /^(?:done|finished|completed|complete|all set|wrapped up)[.!?]*$/i;
   // Keep qualifiers inside the negated phrase: "not done here" and "not
   // done with everything" are unfinished work, not completion declarations.
@@ -83,9 +86,10 @@ export default function (pi: ExtensionAPI) {
 
   let mode = false;
   let nudges = 0;
-  let toolsSinceSettle = false; // did the settled run execute any tools?
+  let toolsThisTurn = false; // has the turn in progress executed any tool?
   let verbalStreak = 0; // consecutive settles without tool work
   let idleNudgePending: symbol | undefined; // identity of the idle preflight/startup
+  let idleNudgeSent = false; // has that pending request already sent its prompt?
   let idleNudgeTimer: ReturnType<typeof setTimeout> | undefined;
 
   const setStatus = (ctx: GoOnContext, text: string | undefined) =>
@@ -99,6 +103,7 @@ export default function (pi: ExtensionAPI) {
 
   function clearIdleNudgePending() {
     idleNudgePending = undefined;
+    idleNudgeSent = false;
     if (idleNudgeTimer !== undefined) {
       clearTimeout(idleNudgeTimer);
       idleNudgeTimer = undefined;
@@ -139,7 +144,18 @@ export default function (pi: ExtensionAPI) {
         return false;
       }
 
-      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+      // Reading credentials can reject (expired token, provider lookup
+      // failure) instead of reporting `{ ok: false }`. Treat that as an auth
+      // failure: leaving it uncaught would keep the guard and its watchdog
+      // alive for NUDGE_START_TIMEOUT_MS and swallow every later nudge.
+      let authed = false;
+      let authDetail: string | undefined;
+      try {
+        const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+        authed = auth.ok;
+      } catch (error) {
+        authDetail = error instanceof Error ? error.message : String(error);
+      }
       // Cancellation may have been followed by a new request while awaiting
       // auth. Stale completions must neither send nor clear the new guard.
       if (idleNudgePending !== request) return false;
@@ -147,10 +163,13 @@ export default function (pi: ExtensionAPI) {
         clearIdleNudgePending();
         return false;
       }
-      if (!auth.ok) {
+      if (!authed) {
         clearIdleNudgePending();
-        if (mode) disarm(ctx, "authentication unavailable");
-        else notify(ctx, "Go-on unavailable — authentication unavailable", "warning");
+        const reason = authDetail
+          ? `authentication failed (${authDetail})`
+          : "authentication unavailable";
+        if (mode) disarm(ctx, reason);
+        else notify(ctx, `Go-on unavailable — ${reason}`, "warning");
         return false;
       }
 
@@ -163,6 +182,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     try {
+      idleNudgeSent = true;
       pi.sendUserMessage(GO_ON, { deliverAs: "steer" });
       return true;
     } catch (error) {
@@ -185,7 +205,9 @@ export default function (pi: ExtensionAPI) {
     if (!sent) return false;
 
     nudges += 1;
-    setStatus(ctx, `go-on: armed (${nudges})`);
+    // Show the budget, not just the count: the cap is what stops a burst, so
+    // the pill should say how close the next nudge is to it.
+    setStatus(ctx, `go-on: armed (${nudges}/${MAX_NUDGES})`);
     return true;
   }
 
@@ -193,18 +215,30 @@ export default function (pi: ExtensionAPI) {
   // explicitly via autoNudge (both the burst chord and /go-on-mode start
   // immediately, then keep nudging at each settled run).
   function arm(ctx: GoOnContext) {
+    // A nudge still waiting on auth belongs to the mode being replaced: drop
+    // its guard so it cannot block this burst's first nudge, and so its stale
+    // auth failure cannot disarm the burst the user just asked for. A request
+    // that already sent keeps its guard, or the burst would send a duplicate.
+    if (!idleNudgeSent) clearIdleNudgePending();
     mode = true;
     nudges = 0;
-    toolsSinceSettle = false;
     verbalStreak = 0;
     setStatus(ctx, "go-on: armed");
     notify(ctx, "Go-on mode ON — continuing toward the original outcome until done or blocked");
   }
 
-  function disarm(ctx: GoOnContext, reason: string) {
+  /** Drop everything a burst accumulated: counters, pending guard, status. */
+  function resetState(ctx: GoOnContext) {
     mode = false;
+    nudges = 0;
+    toolsThisTurn = false;
+    verbalStreak = 0;
     clearIdleNudgePending();
     setStatus(ctx, undefined);
+  }
+
+  function disarm(ctx: GoOnContext, reason: string) {
+    resetState(ctx);
     notify(ctx, `Go-on mode OFF (${reason})`);
   }
 
@@ -229,13 +263,38 @@ export default function (pi: ExtensionAPI) {
       .join("\n");
   }
 
+  /** Drop the list markers, headings, quotes, and emphasis a model commonly
+   *  wraps a closing sentence in, so "**All done.**" still reads as one. */
+  function stripDecoration(line: string): string {
+    return line
+      .trim()
+      .replace(/^(?:[>#]{1,6}\s*|[-*+•]\s+|\d+[.)]\s+)+/, "")
+      .replace(/^[*_~`"'“”‘’]+/, "")
+      .replace(/[*_~`"'“”‘’]+$/, "")
+      .trim();
+  }
+
+  /** The completion phrases are end-anchored, so a wrap-up summary never
+   *  matched them: the prompt asks for "what I did / what remains", which puts
+   *  the verdict first and the tail last. Test the whole message and its final
+   *  line. A verdict that only *opens* the message is deliberately not a
+   *  declaration: deciding whether the rest continues the work needs semantics
+   *  a word list cannot supply, and "Done. Next: the CLI." stopping the burst
+   *  loses work while missing a wrap-up costs one nudge. The canonical summary
+   *  shape still stops through its last line ("Remaining: nothing."). */
   function declaresCompletion(text: string): boolean {
     const normalized = text.trim();
-    if (NEGATED_DONE_PHRASE.test(normalized)) return false;
-    return (
-      DONE_PHRASE.test(normalized) ||
-      SUBJECT_DONE_PHRASE.test(normalized) ||
-      STANDALONE_DONE_PHRASE.test(normalized)
+    if (!normalized) return false;
+    const lines = normalized
+      .split("\n")
+      .map(stripDecoration)
+      .filter((line) => line !== "" && !/^[-*_]{3,}$/.test(line));
+    return [normalized, ...lines.slice(-1)].some(
+      (candidate) =>
+        !NEGATED_DONE_PHRASE.test(candidate) &&
+        (DONE_PHRASE.test(candidate) ||
+          SUBJECT_DONE_PHRASE.test(candidate) ||
+          STANDALONE_DONE_PHRASE.test(candidate)),
     );
   }
 
@@ -246,22 +305,43 @@ export default function (pi: ExtensionAPI) {
   // the burst resumes at the foreign run's settle — every agent_start is
   // followed by an agent_settled, so auto mode cannot wedge.
   pi.on("agent_start", () => {
+    toolsThisTurn = false;
     clearIdleNudgePending();
+  });
+
+  // The counters, the pending idle guard, and the status pill all describe one
+  // transcript. A new, resumed, forked, or navigated session must not inherit
+  // an armed burst from the one the user just left.
+  pi.on("session_start", (_event, ctx) => {
+    if (mode) disarm(ctx, "session changed");
+    else resetState(ctx);
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    if (mode) disarm(ctx, "branch changed");
+    else resetState(ctx);
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
-    mode = false;
-    clearIdleNudgePending();
-    setStatus(ctx, undefined);
+    resetState(ctx);
   });
 
   pi.on("tool_execution_end", () => {
-    if (mode) toolsSinceSettle = true;
+    toolsThisTurn = true;
   });
 
-  pi.on("agent_settled", async (_event, ctx) => {
+  pi.on("agent_settled", async (event, ctx) => {
     clearIdleNudgePending();
     if (!mode) return;
+
+    // Pi reports the abort on the event, not on the message. An Esc pressed
+    // before the run wrote an assistant message leaves the *previous* turn's
+    // stopReason in the branch, so reading only the message would nudge again
+    // and undo the stop.
+    if (event.aborted) {
+      disarm(ctx, "you stopped the agent");
+      return;
+    }
 
     const last = lastAssistantMessage(ctx);
     if (!last) {
@@ -282,7 +362,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     // Work happened (tools ran, or the run stopped mid-tool-use / truncated)?
-    const didWork = toolsSinceSettle || reason === "toolUse" || reason === "length";
+    const didWork = toolsThisTurn || reason === "toolUse" || reason === "length";
 
     if (didWork) {
       verbalStreak = 0;
@@ -295,7 +375,7 @@ export default function (pi: ExtensionAPI) {
       verbalStreak += 1;
     }
 
-    toolsSinceSettle = false;
+    toolsThisTurn = false;
     await autoNudge(ctx);
   });
 
@@ -341,14 +421,32 @@ export default function (pi: ExtensionAPI) {
   // One press = send "go on" (immediate when idle, steer-queued while
   // streaming) + arm the burst; press again to stop it.
   const activateBurst = async (ctx: GoOnContext) => {
-    if (!mode) await arm(ctx);
+    if (!mode) arm(ctx);
     await autoNudge(ctx);
   };
 
   // Keep the bare /go-on command out of Pi's command list while accepting the
-  // explicit mode form as a slash input.
+  // explicit mode form as a slash input, arguments included. Anything starting
+  // with "/go-on mode" is answered here, so a near miss such as "/go-on mode
+  // off now" cannot fall through to the model while auto mode stays armed.
   pi.on("input", async (event, ctx) => {
-    if (event.text.trim().toLowerCase() !== "/go-on mode") return;
+    const match = /^\/go-on\s+mode\b(.*)$/i.exec(event.text.trim());
+    if (!match) return;
+    const value = (match[1].trim().split(/\s+/)[0] ?? "")
+      .toLowerCase()
+      .replace(/[.!?]+$/, "");
+    if (value.startsWith("off")) {
+      if (mode) disarm(ctx, "toggled off");
+      return { action: "handled" };
+    }
+    if (value !== "" && !value.startsWith("on")) {
+      notify(
+        ctx,
+        `Usage: /go-on mode [on|off]${mode ? " (auto mode is still armed)" : ""}`,
+        "warning",
+      );
+      return { action: "handled" };
+    }
     await activateBurst(ctx);
     return { action: "handled" };
   });

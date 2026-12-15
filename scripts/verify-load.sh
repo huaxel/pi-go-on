@@ -47,10 +47,17 @@ out=$(mktemp)
 err=$(mktemp)
 fifo="$agent_dir/stdin.fifo"
 pi_pid=""
+pack_dir=""
 
 cleanup() {
-  [ -n "$pi_pid" ] && kill "$pi_pid" 2>/dev/null || true
-  exec 3>&- 2>/dev/null || true
+  # errexit is live inside an EXIT trap, so a failing command here ends the
+  # script with that status and skips the rest: a passing check would report
+  # failure from its own cleanup. Disabling it structurally beats guarding
+  # every line and hoping the next edit remembers to.
+  set +e
+  [ -n "$pi_pid" ] && kill "$pi_pid" 2>/dev/null
+  exec 3>&-
+  [ -n "$pack_dir" ] && rm -rf "$pack_dir"
   rm -rf "$agent_dir" "$out" "$err"
 }
 trap cleanup EXIT

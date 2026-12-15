@@ -16,7 +16,7 @@ The extension does not start background work on its own. You explicitly start co
 |---|---|
 | `Ctrl+Alt+N` (`Alt+N` fallback) | Send one goal-aware continuation prompt |
 | `Ctrl+Alt+G` (`Alt+G` fallback) | Start/stop auto mode; it nudges after each settled run |
-| `/go-on mode` | Start or continue auto mode |
+| `/go-on mode [on|off]` | Start or continue auto mode, or stop it with `off` |
 | `/go-on-mode [on|off]` | Explicitly control auto mode |
 
 Press the burst shortcut again, run `/go-on-mode off`, or interrupt the active run to stop. Auto mode also disarms on completion, errors, aborts, repeated no-progress verbal turns, or after 15 nudges.
@@ -25,7 +25,12 @@ Press the burst shortcut again, run `/go-on-mode off`, or interrupt the active r
 
 Each nudge asks Pi to inspect what is complete, select one high-value next step toward the original outcome, and verify it. It treats the outcome and explicit deliverables as requirements without assuming the proposed means are; a better in-scope route is welcome, while creative intent should be preserved. It encourages deeper—not broader—work: check consequential assumptions against primary evidence, use concrete domain-appropriate methods, and seek independent or reproducible validation where useful. Cross-field techniques should address a specific weakness, not become role-play or extra deliverables. A nudge leaves the original scope and constraints unchanged. It asks Pi to keep working and to say what it needs from you if it can’t make further progress.
 
-Auto mode is intentionally bounded and heuristic. The extension's completion detection is phrase-based; the model still decides whether the task is actually complete or blocked. Keep the burst limit and user-visible stop control in mind for long runs.
+Auto mode is intentionally bounded and heuristic. The extension's completion detection is phrase-based; the model still decides whether the task is actually complete or blocked. It deliberately errs toward continuing: stopping early abandons work the agent just announced, while missing a wrap-up only costs one extra nudge, so a verdict that merely opens a summary ("Done. Next: the CLI.") does not stop the burst, and a closing "Remaining: nothing." does. The status pill reads `go-on: armed (n/15)` so you can see how many nudges the burst has used against its cap. Keep the burst limit and user-visible stop control in mind for long runs.
+
+## Known limits
+
+- **Completion detection is a heuristic, not a protocol.** It reads the final line of a reply, plus the whole reply. It errs toward continuing, so a wrap-up it does not recognise costs one or two extra nudges before the burst gives up; stopping early would abandon work instead. A reply that only opens with a verdict ("Done. Next: the CLI.") does not stop the burst.
+- **A nudge can be counted without starting a run.** If Pi is compacting when the burst shortcut is pressed, the prompt is rejected before it reaches the session and the extension has no delivery signal to notice; auto mode stays armed with no run until the next settled turn resumes it. A nudge steered into a run that is already streaming is counted immediately and never confirmed, because the start watchdog only covers prompts sent from idle.
 
 ## Migrating from a standalone file copy
 
@@ -47,7 +52,7 @@ VERIFY_FROM_TARBALL=1 ./scripts/verify-load.sh   # what consumers install
 
 `scripts/verify-release.sh [version]` checks a published release the way a consumer meets it: registry metadata, provenance attestation, downloaded tarball bytes against the registry shasum, working-tree parity, and a real runtime load of the published artifact. Run it after each release; maintainers can use it to confirm a release without trusting the build log.
 
-`scripts/verify-shortcuts.sh` covers the hop none of the others can reach: it runs a real TUI in a PTY and presses Ctrl+Alt+N and Ctrl+Alt+G, then asserts that a continuation prompt reached the session and that auto mode armed. RPC mode has no terminal chords, so registration and key matching alone would not prove the shortcuts fire. It needs a selected model with working credentials, so it is a local check rather than a CI job.
+`scripts/verify-shortcuts.sh` covers the hop none of the others can reach: it runs a real TUI in a PTY and presses the chords, then asserts what reached the session. Each chord gets its own run, because one prompt per press cannot say which key produced it and the burst chord arms auto mode, which nudges on its own. The nudge run must deliver a continuation prompt without arming auto mode; the burst run must arm it. It needs a selected model with working credentials, so it is a local check rather than a CI job.
 
 For the one-time npm bootstrap and trusted-publishing setup, see [RELEASING.md](https://github.com/huaxel/pi-go-on/blob/main/RELEASING.md) and run `./scripts/npm-release-setup.sh` from a checkout. The wizard asks for confirmation before the initial irreversible npm publish and never stores credentials.
 

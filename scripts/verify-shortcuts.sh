@@ -30,46 +30,80 @@ if ! command -v script >/dev/null 2>&1; then
   exit 0
 fi
 
-sess=$(mktemp -d)
-cwd=$(mktemp -d)
-out=$(mktemp)
-cleanup() { rm -rf "$sess" "$cwd" "$out"; }
+# One chord per run. A shared prompt makes the two chords indistinguishable,
+# and the burst chord arms auto mode, which nudges again on its own: counting
+# prompts across both presses would pass even with the nudge chord broken.
+# Each run therefore presses exactly one chord and asserts only its own effect.
+#
+# Temp paths are removed by the EXIT trap, not inline: a Ctrl+C during the
+# sleep-driven keystrokes is the likeliest way to abandon this script, and the
+# failure branches must still be able to read the output they report.
+# Tracked inline, not through a helper: a command substitution runs in a
+# subshell, so a path recorded in there never reaches this list.
+temp_paths=()
+
+cleanup() {
+  set +e
+  for path in ${temp_paths[@]+"${temp_paths[@]}"}; do
+    rm -rf "$path"
+  done
+}
 trap cleanup EXIT
+# An untrapped signal skips the EXIT trap, and Ctrl+C during the sleeps below is
+# the likeliest way to abandon this script.
+trap 'exit 130' INT TERM
 
-cd "$cwd"
-# No tools, and the working directory is empty: if a continuation turn starts,
-# it cannot touch anything, and the run is interrupted within seconds.
-{
-  sleep 10
-  printf '%s' "$NUDGE_CHORD"
-  sleep 6
-  printf '%s' "$BURST_CHORD"
-  sleep 6
-  printf '\003'
-  sleep 3
-} | TERM=xterm-256color script -qec \
-  "$PI_BIN --no-tools --no-extensions -e $REPO_DIR --session-dir $sess --name shortcut-check" \
-  /dev/null >"$out" 2>&1 || true
+check_chord() {
+  local chord="$1" expect_armed="$2" label="$3"
+  local sess cwd out session_file delivered armed=0
+  sess=$(mktemp -d)
+  temp_paths+=("$sess")
+  cwd=$(mktemp -d)
+  temp_paths+=("$cwd")
+  out=$(mktemp)
+  temp_paths+=("$out")
+  # No tools, and the working directory is empty: if a continuation turn starts,
+  # it cannot touch anything, and the run is interrupted within seconds.
+  (
+    cd "$cwd" || exit 1
+    {
+      sleep 10
+      printf '%s' "$chord"
+      sleep 8
+      printf '\003'
+      sleep 3
+    } | TERM=xterm-256color script -qec \
+      "'$PI_BIN' --no-tools --no-extensions -e '$REPO_DIR' --session-dir '$sess' --name shortcut-check" \
+      /dev/null >"$out" 2>&1 || true
+  )
+  session_file=$(find "$sess" -name '*.jsonl' 2>/dev/null | head -1)
+  if [ -z "$session_file" ]; then
+    echo "FAIL: $label: the TUI session recorded no transcript" >&2
+    tail -c 400 "$out" >&2 || true
+    return 1
+  fi
+  delivered=$(grep -c "$EXPECTED_PROMPT" "$session_file" 2>/dev/null || true)
+  if tr -d '\000' <"$out" | grep -q 'go-on: armed'; then
+    armed=1
+  fi
+  if [ "${delivered:-0}" -lt 1 ]; then
+    echo "FAIL: $label delivered no continuation prompt" >&2
+    tail -c 400 "$out" >&2 || true
+    return 1
+  fi
+  if [ "$expect_armed" = "1" ] && [ "$armed" -ne 1 ]; then
+    echo "FAIL: $label did not arm auto mode (no 'go-on: armed' status rendered); output tail:" >&2
+    tail -c 400 "$out" >&2 || true
+    return 1
+  fi
+  if [ "$expect_armed" = "0" ] && [ "$armed" -eq 1 ]; then
+    echo "FAIL: $label armed auto mode; the nudge key must send one prompt only" >&2
+    return 1
+  fi
+  echo "  $label delivered a continuation prompt ($delivered prompt(s)); auto mode $([ "$expect_armed" = "1" ] && echo armed || echo untouched)"
+}
 
-session_file=$(find "$sess" -name '*.jsonl' 2>/dev/null | head -1)
-if [ -z "$session_file" ]; then
-  echo "FAIL: the TUI session recorded no transcript" >&2
-  tail -c 400 "$out" >&2 || true
-  exit 1
-fi
-
-delivered=$(grep -c "$EXPECTED_PROMPT" "$session_file" 2>/dev/null || true)
-if [ "${delivered:-0}" -lt 1 ]; then
-  echo "FAIL: no continuation prompt reached pi from the shortcut keystrokes" >&2
-  tail -c 400 "$out" >&2 || true
-  exit 1
-fi
-echo "  Ctrl+Alt+N delivered a continuation prompt ($delivered prompt(s) in the session)"
-
-if ! tr -d '\000' <"$out" | grep -q 'go-on: armed'; then
-  echo "FAIL: Ctrl+Alt+G did not arm auto mode (no 'go-on: armed' status rendered)" >&2
-  exit 1
-fi
-echo "  Ctrl+Alt+G armed auto mode (status rendered)"
+check_chord "$NUDGE_CHORD" 0 "Ctrl+Alt+N"
+check_chord "$BURST_CHORD" 1 "Ctrl+Alt+G"
 
 echo "OK: both shortcuts fire in a real TUI session"
