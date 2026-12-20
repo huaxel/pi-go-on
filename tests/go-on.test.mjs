@@ -9,17 +9,20 @@ process.on("exit", () => {
   for (const h of harnesses) h.events.get("session_shutdown")({}, h.ctx);
 });
 
-function makeHarness({ model = {}, auth = { ok: true }, getAuth = async () => auth } = {}) {
+function makeHarness({ model = {}, auth = { ok: true }, getAuth = async () => auth, contextUsage, compactImpl } = {}) {
   const events = new Map();
   const shortcuts = new Map();
   const commands = new Map();
   const sent = [];
   const statuses = [];
   const notifications = [];
+  const compactCalls = [];
+  const order = [];
+  let usage = contextUsage;
   let branch = [];
   let idle = true;
   const pi = {
-    sendUserMessage: (...args) => sent.push(args),
+    sendUserMessage: (...args) => { order.push("send"); sent.push(args); },
     on: (name, handler) => events.set(name, handler),
     registerShortcut: (name, options) => shortcuts.set(name, options.handler),
     registerCommand: (name, options) => commands.set(name, options.handler),
@@ -29,13 +32,20 @@ function makeHarness({ model = {}, auth = { ok: true }, getAuth = async () => au
     model,
     modelRegistry: { getApiKeyAndHeaders: getAuth },
     sessionManager: { getBranch: () => branch },
+    getContextUsage: () => (typeof usage === "function" ? usage() : usage),
+    compact: (options) => {
+      compactCalls.push(options);
+      order.push("compact");
+      if (compactImpl) return compactImpl(options);
+      options?.onComplete?.({});
+    },
     ui: {
       setStatus: (key, value) => statuses.push([key, value]),
       notify: (message, type) => notifications.push([message, type]),
     },
   };
   goOn(pi);
-  const harness = { events, shortcuts, commands, sent, statuses, notifications, ctx, setBranch: (value) => { branch = value; }, setIdle: (value) => { idle = value; } };
+  const harness = { events, shortcuts, commands, sent, statuses, notifications, compactCalls, order, ctx, setBranch: (value) => { branch = value; }, setIdle: (value) => { idle = value; }, setContextUsage: (value) => { usage = value; } };
   harnesses.push(harness);
   return harness;
 }
@@ -728,6 +738,122 @@ for (const text of [
     await h.events.get("session_shutdown")({}, h.ctx);
   } finally {
     mock.timers.reset();
+  }
+}
+
+// Compaction runs before an auto nudge once usage crosses 40% of the window.
+{
+  const h = makeHarness({ contextUsage: { tokens: 100_000, contextWindow: 1_000_000, percent: 10 } });
+  try {
+    await h.shortcuts.get(BURST)(h.ctx);
+    assert(h.compactCalls.length === 0, "below-threshold burst compacted");
+    assert(h.sent.length === 1, "below-threshold burst did not nudge");
+  } finally {
+    await h.events.get("session_shutdown")({}, h.ctx);
+  }
+}
+
+{
+  const h = makeHarness({ contextUsage: { tokens: 500_000, contextWindow: 1_000_000, percent: 50 } });
+  try {
+    await h.shortcuts.get(BURST)(h.ctx);
+    assert(h.compactCalls.length === 1, "above-threshold burst did not compact");
+    assert(h.sent.length === 1, "above-threshold burst did not nudge after compaction");
+    assert(h.order.join(",") === "compact,send", `compaction did not run before the nudge: ${h.order.join(",")}`);
+    assert(h.compactCalls[0].customInstructions.includes("original goal"), "compaction instructions lacked goal anchor");
+    assert(h.statuses.at(-1)?.[1] === "go-on: armed (1/15)", "status wrong after compaction nudge");
+  } finally {
+    await h.events.get("session_shutdown")({}, h.ctx);
+  }
+}
+
+// Compaction also runs before a loop nudge after the context grows.
+{
+  const h = makeHarness({ contextUsage: { tokens: 100_000, contextWindow: 1_000_000, percent: 10 } });
+  try {
+    await h.shortcuts.get(BURST)(h.ctx);
+    assert(h.compactCalls.length === 0, "initial small burst compacted");
+    h.events.get("agent_start")({}, h.ctx);
+    h.setContextUsage({ tokens: 600_000, contextWindow: 1_000_000, percent: 60 });
+    h.setBranch([assistant("Wrote the parser; the CLI is next.")]);
+    await h.events.get("agent_settled")({}, h.ctx);
+    assert(h.compactCalls.length === 1, "loop settle did not compact above threshold");
+    assert(h.sent.length === 2, "loop settle did not nudge after compaction");
+    assert(h.order.join(",") === "send,compact,send", `loop compaction order wrong: ${h.order.join(",")}`);
+  } finally {
+    await h.events.get("session_shutdown")({}, h.ctx);
+  }
+}
+
+// A delayed onComplete still blocks the nudge until compaction finishes.
+{
+  const h = makeHarness({
+    contextUsage: { tokens: 500_000, contextWindow: 1_000_000, percent: 50 },
+    compactImpl: (options) => { setTimeout(() => options.onComplete({}), 10); },
+  });
+  try {
+    await h.shortcuts.get(BURST)(h.ctx);
+    assert(h.sent.length === 1, "delayed compaction did not nudge after completion");
+    assert(h.order.join(",") === "compact,send", `delayed compaction order wrong: ${h.order.join(",")}`);
+  } finally {
+    await h.events.get("session_shutdown")({}, h.ctx);
+  }
+}
+
+// PI_GO_ON_COMPACT_TOKENS=0 disables compaction; an explicit threshold overrides the ratio.
+{
+  const h = makeHarness({ contextUsage: { tokens: 500_000, contextWindow: 1_000_000, percent: 50 } });
+  const previous = process.env.PI_GO_ON_COMPACT_TOKENS;
+  try {
+    process.env.PI_GO_ON_COMPACT_TOKENS = "0";
+    await h.shortcuts.get(BURST)(h.ctx);
+    assert(h.compactCalls.length === 0, "PI_GO_ON_COMPACT_TOKENS=0 still compacted");
+    assert(h.sent.length === 1, "disabled compaction blocked the nudge");
+    await h.events.get("session_shutdown")({}, h.ctx);
+
+    process.env.PI_GO_ON_COMPACT_TOKENS = "600000";
+    const h2 = makeHarness({ contextUsage: { tokens: 500_000, contextWindow: 1_000_000, percent: 50 } });
+    try {
+      await h2.shortcuts.get(BURST)(h2.ctx);
+      assert(h2.compactCalls.length === 0, "explicit threshold ignored");
+    } finally {
+      await h2.events.get("session_shutdown")({}, h2.ctx);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PI_GO_ON_COMPACT_TOKENS;
+    else process.env.PI_GO_ON_COMPACT_TOKENS = previous;
+  }
+}
+
+// A compaction failure warns once, still nudges, and does not retry in the same burst.
+{
+  const h = makeHarness({
+    contextUsage: { tokens: 500_000, contextWindow: 1_000_000, percent: 50 },
+    compactImpl: (options) => options.onError(new Error("boom")),
+  });
+  try {
+    await h.shortcuts.get(BURST)(h.ctx);
+    assert(h.sent.length === 1, "compaction failure blocked the nudge");
+    assert(h.notifications.some(([m]) => m.includes("compaction failed: boom")), "compaction failure did not warn");
+    h.events.get("agent_start")({}, h.ctx);
+    h.setBranch([assistant("Working on it.")]);
+    await h.events.get("agent_settled")({}, h.ctx);
+    assert(h.compactCalls.length === 1, "failed compaction retried within the burst");
+    assert(h.sent.length === 2, "burst did not continue after compaction failure");
+  } finally {
+    await h.events.get("session_shutdown")({}, h.ctx);
+  }
+}
+
+// Unknown usage (null tokens right after compaction) skips compaction safely.
+{
+  const h = makeHarness({ contextUsage: { tokens: null, contextWindow: 1_000_000, percent: null } });
+  try {
+    await h.shortcuts.get(BURST)(h.ctx);
+    assert(h.compactCalls.length === 0, "unknown usage triggered compaction");
+    assert(h.sent.length === 1, "unknown usage blocked the nudge");
+  } finally {
+    await h.events.get("session_shutdown")({}, h.ctx);
   }
 }
 

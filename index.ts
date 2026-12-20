@@ -64,6 +64,12 @@ export default function (pi: ExtensionAPI) {
   const NUDGE_START_TIMEOUT_MS = 60_000;
   /** Nudge this many purely verbal answers before declaring the agent done. */
   const VERBAL_PASSES = 1;
+  /** Compact before an auto nudge once usage exceeds this share of the context window. */
+  const COMPACT_THRESHOLD_RATIO = 0.4;
+  /** Fallback token threshold when the context window is unknown. */
+  const DEFAULT_COMPACT_THRESHOLD_TOKENS = 400_000;
+  const COMPACT_INSTRUCTIONS =
+    "Preserve the original goal, explicit deliverables, constraints, decisions, files changed, verification evidence, current state, and the next concrete steps. Keep enough detail to continue the autonomous loop without re-reading everything.";
   type GoOnContext = ExtensionContext | ExtensionCommandContext;
 
   /** Explicit completion declarations. End-anchored on purpose:
@@ -91,6 +97,8 @@ export default function (pi: ExtensionAPI) {
   let idleNudgePending: symbol | undefined; // identity of the idle preflight/startup
   let idleNudgeSent = false; // has that pending request already sent its prompt?
   let idleNudgeTimer: ReturnType<typeof setTimeout> | undefined;
+  let compactionBlocked = false; // skip further compaction attempts in this burst after a failure
+  let compactionInFlight: Promise<boolean> | undefined;
 
   const setStatus = (ctx: GoOnContext, text: string | undefined) =>
     ctx.ui.setStatus("go-on-mode", text);
@@ -108,6 +116,75 @@ export default function (pi: ExtensionAPI) {
       clearTimeout(idleNudgeTimer);
       idleNudgeTimer = undefined;
     }
+  }
+
+  /** Token threshold above which an auto nudge compacts first. `PI_GO_ON_COMPACT_TOKENS=0` disables it. */
+  function compactThresholdTokens(contextWindow: number | undefined): number {
+    const raw = process.env.PI_GO_ON_COMPACT_TOKENS;
+    if (raw !== undefined && raw.trim() !== "") {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+    }
+    if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+      return Math.floor(contextWindow * COMPACT_THRESHOLD_RATIO);
+    }
+    return DEFAULT_COMPACT_THRESHOLD_TOKENS;
+  }
+
+  /** Compact before a nudge when the context is large, so loops do not keep re-prefilling it. */
+  function maybeCompact(ctx: GoOnContext): Promise<boolean> | undefined {
+    if (compactionBlocked) return undefined;
+    if (compactionInFlight) return compactionInFlight;
+
+    let usage: ReturnType<GoOnContext["getContextUsage"]> | undefined;
+    try {
+      usage = ctx.getContextUsage?.();
+    } catch {
+      usage = undefined;
+    }
+    const tokens = usage?.tokens;
+    if (typeof tokens !== "number" || !Number.isFinite(tokens)) return undefined;
+    const threshold = compactThresholdTokens(usage?.contextWindow);
+    if (threshold <= 0 || tokens <= threshold) return undefined;
+    // Compaction aborts an active operation, so only run it while idle.
+    if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return undefined;
+
+    const previousStatus = mode ? `go-on: armed (${nudges}/${MAX_NUDGES})` : undefined;
+    setStatus(ctx, `go-on: compacting (${Math.round(tokens / 1000)}K)`);
+    const request = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      const fail = (error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        notify(ctx, `Go-on compaction failed: ${detail}`, "warning");
+        finish(false);
+      };
+      try {
+        ctx.compact({
+          customInstructions: COMPACT_INSTRUCTIONS,
+          onComplete: () => finish(true),
+          onError: (error) => fail(error),
+        });
+      } catch (error) {
+        fail(error);
+      }
+    });
+    const tracked = request
+      .then((ok) => {
+        if (!ok) compactionBlocked = true;
+        if (mode) setStatus(ctx, previousStatus ?? "go-on: armed");
+        else setStatus(ctx, undefined);
+        return ok;
+      })
+      .finally(() => {
+        if (compactionInFlight === tracked) compactionInFlight = undefined;
+      });
+    compactionInFlight = tracked;
+    return tracked;
   }
 
   /** Send "go on", avoiding overlapping idle prompts and preflighting auth. */
@@ -201,6 +278,12 @@ export default function (pi: ExtensionAPI) {
       return false;
     }
 
+    const pendingCompaction = maybeCompact(ctx);
+    if (pendingCompaction) {
+      await pendingCompaction;
+      if (!mode) return false;
+    }
+
     const sent = await nudge(ctx, { requiresMode: true });
     if (!sent) return false;
 
@@ -223,6 +306,7 @@ export default function (pi: ExtensionAPI) {
     mode = true;
     nudges = 0;
     verbalStreak = 0;
+    compactionBlocked = false;
     setStatus(ctx, "go-on: armed");
     notify(ctx, "Go-on mode ON — continuing toward the original outcome until done or blocked");
   }
@@ -233,6 +317,7 @@ export default function (pi: ExtensionAPI) {
     nudges = 0;
     toolsThisTurn = false;
     verbalStreak = 0;
+    compactionBlocked = false;
     clearIdleNudgePending();
     setStatus(ctx, undefined);
   }

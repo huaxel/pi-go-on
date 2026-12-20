@@ -27,6 +27,12 @@ Each nudge asks Pi to inspect what is complete, select one high-value next step 
 
 Auto mode is intentionally bounded and heuristic. The extension's completion detection is phrase-based; the model still decides whether the task is actually complete or blocked. It deliberately errs toward continuing: stopping early abandons work the agent just announced, while missing a wrap-up only costs one extra nudge, so a verdict that merely opens a summary ("Done. Next: the CLI.") does not stop the burst, and a closing "Remaining: nothing." does. The status pill reads `go-on: armed (n/15)` so you can see how many nudges the burst has used against its cap. Keep the burst limit and user-visible stop control in mind for long runs.
 
+## Context compaction
+
+Before an automatic nudge, auto mode checks `ctx.getContextUsage()`. When context exceeds 40% of the model's context window (400K tokens on a 1M model), it compacts the session and waits for completion before sending the nudge. This keeps long autonomous loops from repeatedly re-prefilling a 400K-700K context. Single nudges (`Ctrl+Alt+N`) never compact, and an already-running turn is not interrupted.
+
+Compaction uses Pi's manual `ctx.compact()` path, so it works even when automatic threshold compaction is disabled in settings. It costs one summarization pass over the summarized history. Set `PI_GO_ON_COMPACT_TOKENS` to an absolute token threshold to override the 40% ratio, or `0` to disable compaction. After a compaction failure the burst warns once and continues without retrying compaction until the next burst.
+
 ## Known limits
 
 - **Completion detection is a heuristic, not a protocol.** It reads the final line of a reply, plus the whole reply. It errs toward continuing, so a wrap-up it does not recognise costs one or two extra nudges before the burst gives up; stopping early would abandon work instead. A reply that only opens with a verdict ("Done. Next: the CLI.") does not stop the burst.
